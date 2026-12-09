@@ -128,6 +128,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Built here rather than at first use so its init runs on every launch: it
         // drops the orphaned saved-resolution key.
         _ = ResolutionService.shared
+        MirroredCursorService.shared.start()
 
         // Re-establish Extra Brightness (EDR upscaling) for displays whose
         // toggle is persisted on. Deferred a beat so DisplayManager's initial
@@ -265,6 +266,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
         BrightnessKeyService.shared.stop()
+        MirroredCursorService.shared.stop()
         // Drop EDR overlays and restore SDR on externals Crisp switched to HDR,
         // so no monitor is left bright with no boost and no DDC control.
         BrightnessBoostService.shared.prepareForTermination()

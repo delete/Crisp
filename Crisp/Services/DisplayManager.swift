@@ -89,6 +89,7 @@ class DisplayManager: ObservableObject {
     /// What each external display ID named at the last refresh, so only the IDs whose
     /// fingerprint actually changed invalidate their DDC transport (not an untouched display).
     private var externalChannelFingerprints: [CGDirectDisplayID: String] = [:]
+    private var delayedDDCProbes: [CGDirectDisplayID: Task<Void, Never>] = [:]
 
     // nonisolated(unsafe) so deinit (nonisolated in Swift 6) can access this.
     nonisolated(unsafe) private var callbackContext: UnsafeMutableRawPointer?
@@ -111,6 +112,7 @@ class DisplayManager: ObservableObject {
     }
 
     deinit {
+        for task in delayedDDCProbes.values { task.cancel() }
         if let ctx = callbackContext {
             CGDisplayRemoveReconfigurationCallback(displayReconfigCallback, ctx)
             Unmanaged<DisplayManager>.fromOpaque(ctx).release()
@@ -135,7 +137,8 @@ class DisplayManager: ObservableObject {
     /// online display, so plugging in one monitor can't cancel a pending write or fade on another.
     private func invalidateDDCTopologyForChangedChannels(online newIDSet: Set<CGDirectDisplayID>) {
         var fingerprints: [CGDirectDisplayID: String] = [:]
-        for id in newIDSet where CGDisplayIsBuiltin(id) == 0 && !MirroredModeService.isMirrorVirtual(id) {
+        for id in newIDSet where CGDisplayIsBuiltin(id) == 0 && !MirroredModeService.isMirrorVirtual(id)
+            && !VirtualDisplayService.shared.isVirtualDisplay(id) {
             fingerprints[id] = externalChannelFingerprint(for: id)
         }
 
@@ -144,6 +147,7 @@ class DisplayManager: ObservableObject {
             current: fingerprints
         )
         externalChannelFingerprints = fingerprints
+        DDCService.shared.updateDisplayConnections(fingerprints: fingerprints)
 
         guard !changed.isEmpty else { return }
         BrightnessService.shared.invalidateDDCTopology(for: changed)
@@ -174,6 +178,7 @@ class DisplayManager: ObservableObject {
 
         let removedIDs = currentIDs.subtracting(newIDSet)
         removedIDs.forEach {
+            delayedDDCProbes.removeValue(forKey: $0)?.cancel()
             DDCService.shared.clearCache(for: $0)
             BrightnessService.shared.invalidateDDCState(for: $0)
             GammaService.shared.invalidate(for: $0)
@@ -218,10 +223,15 @@ class DisplayManager: ObservableObject {
             // Monitors often answer DDC with garbage for the first seconds after link
             // training, and a failed connect-time read has no other retry; a delayed
             // re-read heals a stale slider seed (no-op if the first read was fine).
-            if !display.isBuiltin {
-                Task {
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+            if !display.isBuiltin, let operation = DDCService.shared.operationToken(for: display.displayID) {
+                delayedDDCProbes[display.displayID]?.cancel()
+                delayedDDCProbes[display.displayID] = Task {
+                    do {
+                        try await Task.sleep(nanoseconds: 3_000_000_000)
+                    } catch { return }
+                    guard !Task.isCancelled, DDCService.shared.allows(operation) else { return }
                     await BrightnessService.shared.refreshBrightness(for: display)
+                    guard !Task.isCancelled, DDCService.shared.allows(operation) else { return }
                     VolumeService.shared.refreshVolume(for: display)
                 }
             }
@@ -260,6 +270,9 @@ class DisplayManager: ObservableObject {
         PhysicalDisplayToggleService.shared.restoreIfNoActiveDisplay()
 
         BrightnessService.shared.startObservingNativeBrightness(for: displays)
+        // A physical mirror target can disappear without removing its virtual
+        // NSScreen. Use the CG-driven topology refresh for associated sources.
+        VirtualDisplayService.shared.scheduleAssociationReconcile()
     }
 
     /// Monitor models (vendor-product, the override file's scope) the auto-enable below has
