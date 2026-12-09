@@ -1,7 +1,7 @@
 import CoreGraphics
 
 struct DDCOperationGeneration {
-    struct Token: Equatable {
+    struct Token: Equatable, Sendable {
         let topology: UInt64
         let request: UInt64
     }

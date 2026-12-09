@@ -84,6 +84,10 @@ final class VolumeService: ObservableObject {
     /// re-run on every refresh; a monitor answering late heals next pass.
     func refreshVolume(for display: DisplayInfo) {
         guard !display.isBuiltin, !disabled.contains(display.displayUUID) else { return }
+        guard DDCService.shared.isEnabled(for: display.displayID) else {
+            display.volumeSupported = false
+            return
+        }
         // Seed from memory (or the user's force override) so a failed probe
         // can't hide the feature; the read below still adopts the monitor's
         // current level whenever it works.
@@ -94,6 +98,7 @@ final class VolumeService: ObservableObject {
         let uuid = display.displayUUID
         DDCService.shared.readAsync(displayID: id, command: DDCService.volumeVCP) { result in
             Task { @MainActor in
+                guard DDCService.shared.isEnabled(for: id), DisplayInfo.cgDisplayUUID(id) == uuid else { return }
                 guard let result else {
                     // Only while the feature is hidden: a remembered or forced
                     // display failing a probe is the DDC layer's line to log.

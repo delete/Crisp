@@ -669,6 +669,38 @@
         }
       }
     },
+    "Hardware Controls (DDC)" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "硬件控制（DDC）"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "硬體控制（DDC）"
+          }
+        }
+      }
+    },
+    "Hardware controls are disabled for this launch. Saved choices take effect when you launch normally." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "本次启动已禁用所有硬件控制。保存的设置将在正常启动时生效。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此次啟動已停用所有硬體控制。儲存的設定會在正常啟動時生效。"
+          }
+        }
+      }
+    },
     "Input" : {
       "localizations" : {
         "zh-Hans" : {
@@ -1065,6 +1097,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "關閉"
+          }
+        }
+      }
+    },
+    "Turn off for hubs or adapters that cause flickering or disconnects. Scaling and software dimming stay available." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "如果集线器或转接器导致闪烁或断连，请关闭此选项。缩放和软件调光仍然可用。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "若集線器或轉接器導致閃爍或斷線，請關閉此選項。縮放和軟體調光仍可使用。"
           }
         }
       }

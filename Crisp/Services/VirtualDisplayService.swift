@@ -17,6 +17,14 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
         loadConfigs()
     }
 
+    private var topologyTask: Task<Void, Never>?
+    private var topologyPending = false
+    private var isShuttingDown = false
+    private var pausedForMissingTarget: Set<UUID> = []
+    private var previouslyMissingTargets: Set<UUID> = []
+    private var resumeAttempts: Set<UUID> = []
+    private var creatingConfigIDs: Set<UUID> = []
+
     // MARK: - Config Model
 
     struct VirtualDisplayConfig: Codable, Identifiable, Equatable {
@@ -134,6 +142,17 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     /// block on WindowServer IPC. See docs/display-notes.md (VirtualDisplayService.create).
     @discardableResult
     func create(config: VirtualDisplayConfig) async -> Bool {
+        if activeDisplayObjects[config.id] != nil { return true }
+        guard !isShuttingDown, !creatingConfigIDs.contains(config.id) else { return false }
+        if MirrorService.shared.hasSavedAssociation(for: config.displayUUID),
+           MirrorService.shared.associatedDisplay(for: config.displayUUID) == nil {
+            pausedForMissingTarget.insert(config.id)
+            previouslyMissingTargets.insert(config.id)
+            resumeAttempts.remove(config.id)
+            return false
+        }
+        creatingConfigIDs.insert(config.id)
+        defer { creatingConfigIDs.remove(config.id) }
         // A stored size comes from defaults; a negative or huge one trapped here at every launch.
         guard let pixelsWide = UInt32(exactly: config.width), let pixelsHigh = UInt32(exactly: config.height),
               pixelsWide > 0, pixelsHigh > 0 else { return false }
@@ -209,6 +228,15 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
         activeConfigIDs.insert(config.id)
 
         await applyConfiguredResolution(virtualDisplay.displayID, config: config)
+        await MirrorService.shared.restoreVirtualMirror(source: virtualDisplay.displayID)
+        // Registering another virtual can remove an earlier mirror relationship.
+        // Reapply the other saved associations after this display has settled too.
+        for (id, display) in activeDisplayObjects where id != config.id {
+            await MirrorService.shared.restoreVirtualMirror(source: display.displayID)
+        }
+        pausedForMissingTarget.remove(config.id)
+        previouslyMissingTargets.remove(config.id)
+        resumeAttempts.remove(config.id)
         return true
     }
 
@@ -246,6 +274,8 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     }
 
     func destroyAll() {
+        isShuttingDown = true
+        topologyTask?.cancel()
         for uuid in activeConfigIDs {
             activeDisplayObjects.removeValue(forKey: uuid)
         }
@@ -263,12 +293,11 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
             }
             return false
         }
+        pausedForMissingTarget.remove(configID)
+        previouslyMissingTargets.remove(configID)
+        resumeAttempts.remove(configID)
         guard let displayID = activeDisplayObjects[configID]?.displayID else { return true }
-        var count: UInt32 = 0
-        guard CGGetActiveDisplayList(0, nil, &count) == .success else { return false }
-        var displays = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetActiveDisplayList(count, &displays, &count) == .success,
-              displays.prefix(Int(count)).contains(where: { $0 != displayID }) else { return false }
+        guard hasOtherActiveDisplay(excluding: displayID) else { return false }
         destroy(configID: configID)
         await waitForDisplayOffline(displayID)
         return CGDisplayIsOnline(displayID) == 0
@@ -276,6 +305,14 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
 
     @discardableResult
     func destroy(configID: UUID) -> Bool {
+        pausedForMissingTarget.remove(configID)
+        previouslyMissingTargets.remove(configID)
+        resumeAttempts.remove(configID)
+        return releaseActiveDisplay(configID: configID)
+    }
+
+    @discardableResult
+    private func releaseActiveDisplay(configID: UUID) -> Bool {
         guard activeDisplayObjects[configID] != nil else {
             return false
         }
@@ -284,6 +321,70 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
         activeConfigIDs.remove(configID)
 
         return true
+    }
+
+    // MARK: - Associated physical displays
+
+    private func hasOtherActiveDisplay(excluding displayID: CGDirectDisplayID) -> Bool {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success else { return false }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return false }
+        return ids.prefix(Int(count)).contains { $0 != displayID }
+    }
+
+    func scheduleAssociationReconcile() {
+        guard !isShuttingDown else { return }
+        topologyPending = true
+        guard topologyTask == nil else { return }
+        topologyTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.topologyTask = nil }
+            while self.topologyPending && !self.isShuttingDown && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled, !self.isShuttingDown else { return }
+                self.topologyPending = false
+                await self.reconcileAssociatedDisplays()
+            }
+        }
+    }
+
+    private func reconcileAssociatedDisplays() async {
+        for config in configs where !creatingConfigIDs.contains(config.id) {
+            guard !isShuttingDown, !Task.isCancelled else { return }
+            let associated = MirrorService.shared.hasSavedAssociation(for: config.displayUUID)
+            let online = MirrorService.shared.associatedDisplay(for: config.displayUUID) != nil
+            // Keep only the numeric ID here: retaining the CGVirtualDisplay object
+            // across waitForDisplayOffline would prevent its destruction.
+            let source = activeDisplayObjects[config.id]?.displayID
+            if !online {
+                resumeAttempts.remove(config.id)
+                if source != nil { previouslyMissingTargets.insert(config.id) }
+            }
+            let action = AssociatedVirtualDisplayPolicy.action(
+                hasAssociation: associated, isActive: source != nil, targetOnline: online,
+                isPaused: pausedForMissingTarget.contains(config.id),
+                wasDisconnected: previouslyMissingTargets.contains(config.id),
+                hasOtherActiveDisplay: source.map { hasOtherActiveDisplay(excluding: $0) } ?? false)
+            switch action {
+            case .none: break
+            case .suspend:
+                guard let source else { continue }
+                pausedForMissingTarget.insert(config.id)
+                releaseActiveDisplay(configID: config.id)
+                await waitForDisplayOffline(source)
+                for display in activeDisplayObjects.values {
+                    await MirrorService.shared.restoreVirtualMirror(source: display.displayID)
+                }
+            case .resume:
+                guard resumeAttempts.insert(config.id).inserted else { continue }
+                _ = await create(config: config)
+            case .restore:
+                guard let source else { continue }
+                previouslyMissingTargets.remove(config.id)
+                await MirrorService.shared.restoreVirtualMirror(source: source)
+            }
+        }
     }
 
     // MARK: - Config Management
@@ -303,6 +404,9 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     }
 
     func removeConfig(id: UUID) {
+        if let config = configs.first(where: { $0.id == id }) {
+            MirrorService.shared.forgetVirtualMirror(identity: config.displayUUID)
+        }
         destroy(configID: id)
         configs.removeAll { $0.id == id }
         saveConfigs()

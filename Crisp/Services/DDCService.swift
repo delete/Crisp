@@ -51,10 +51,17 @@ final class DDCService: ObservableObject, @unchecked Sendable {
     static let powerVCP: UInt8      = 0xD6
 
     private let operationQueues = DDCOperationQueuePool()
+    private static let disabledDisplaysKey = "crisp.ddcDisabledDisplays"
+    private let policyLock = NSLock()
+    private var connectionPolicy = DDCConnectionPolicy(
+        disabledUUIDs: Set(UserDefaults.standard.stringArray(forKey: DDCService.disabledDisplaysKey) ?? []),
+        disabledForLaunch: ProcessInfo.processInfo.arguments.contains("--disable-ddc")
+    )
 
     // MARK: - VCP Read Cache (5-second TTL)
 
     private struct VCPCacheEntry {
+        let operation: DDCConnectionPolicy.Operation
         let current: UInt16
         let max: UInt16
         let timestamp: Date
@@ -109,7 +116,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         CGGetOnlineDisplayList(displayCount, &displayIDs, &displayCount)
         let externalIDs = (0..<Int(displayCount))
             .map { displayIDs[$0] }
-            .filter { CGDisplayIsBuiltin($0) == 0 }
+            .filter { id in policyLock.withLock { connectionPolicy.hasConnection(for: id) } }
         guard !externalIDs.isEmpty else { return ([:], []) }
 
         // Depth-first walk of the entire IOService plane.
@@ -294,10 +301,13 @@ final class DDCService: ObservableObject, @unchecked Sendable {
 
     /// Each message goes out twice, 10 ms before each copy, as in MonitorControl, BetterDisplay
     /// and m1ddc: some monitors act only on the second copy (docs/ddc-notes.md, PR #245).
-    private func arm64Send(_ avService: IOAVService, _ buf: inout [UInt8]) -> IOReturn {
+    private func arm64Send(
+        _ avService: IOAVService, _ buf: inout [UInt8], operation: DDCConnectionPolicy.Operation
+    ) -> IOReturn {
         var ret = kIOReturnSuccess
         for _ in 0..<2 {
             Thread.sleep(forTimeInterval: 0.01)
+            guard allows(operation) else { return kIOReturnNotPermitted }
             ret = IOAVServiceWriteI2C(avService, 0x37, 0x51, &buf, UInt32(buf.count))
             // A deaf channel can take seconds per call, so a failed first copy ends it.
             guard ret == kIOReturnSuccess else { break }
@@ -308,7 +318,8 @@ final class DDCService: ObservableObject, @unchecked Sendable {
     /// ARM64 DDC write: Set VCP Feature over IOAVService.
     /// Payload: [0x84, 0x03, vcpCode, valueHigh, valueLow, checksum], checksum XORed
     /// from 0x50 (0x6E DDC dest ^ 0x51 sub-address) over the payload bytes.
-    private func arm64Write(displayID: CGDirectDisplayID, command: UInt8, value: UInt16) -> Bool {
+    private func arm64Write(operation: DDCConnectionPolicy.Operation, command: UInt8, value: UInt16) -> Bool {
+        let displayID = operation.displayID
         guard let avService = findAVService(for: displayID) else {
             Self.log.debug("write \(Self.hex(command), privacy: .public) display \(displayID, privacy: .public): no DDC channel")
             return false
@@ -321,7 +332,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         for b in payload { checksum ^= b }
 
         var buf: [UInt8] = payload + [checksum]
-        let ret = arm64Send(avService, &buf)
+        let ret = arm64Send(avService, &buf, operation: operation)
         if ret != kIOReturnSuccess {
             Self.log.debug("write \(Self.hex(command), privacy: .public)=\(value, privacy: .public) display \(displayID, privacy: .public): I2C error \(String(format: "0x%08X", ret), privacy: .public)")
         }
@@ -331,7 +342,8 @@ final class DDCService: ObservableObject, @unchecked Sendable {
     /// ARM64 DDC read: send a Get VCP request then read the response via IOAVService.
     /// Request layout: [0x82, 0x01, vcpCode, checksum]
     /// Response bytes 4-7 carry: [maxHigh, maxLow, curHigh, curLow]
-    private func arm64Read(displayID: CGDirectDisplayID, command: UInt8) -> (current: UInt16, max: UInt16)? {
+    private func arm64Read(operation: DDCConnectionPolicy.Operation, command: UInt8) -> (current: UInt16, max: UInt16)? {
+        let displayID = operation.displayID
         guard let avService = findAVService(for: displayID) else {
             Self.log.debug("read \(Self.hex(command), privacy: .public) display \(displayID, privacy: .public): no DDC channel")
             return nil
@@ -347,13 +359,14 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         for b in requestPayload { requestChecksum ^= b }
         var requestBuf: [UInt8] = requestPayload + [requestChecksum]
 
-        let writeRet = arm64Send(avService, &requestBuf)
+        let writeRet = arm64Send(avService, &requestBuf, operation: operation)
         guard writeRet == kIOReturnSuccess else {
             return fail("request write I2C error \(String(format: "0x%08X", writeRet))")
         }
 
         Thread.sleep(forTimeInterval: 0.05)
 
+        guard allows(operation) else { return nil }
         var replyBuf = [UInt8](repeating: 0, count: 11)
         let readRet = IOAVServiceReadI2C(avService, 0x37, 0x51, &replyBuf, UInt32(replyBuf.count))
         guard readRet == kIOReturnSuccess else {
@@ -397,15 +410,18 @@ final class DDCService: ObservableObject, @unchecked Sendable {
     enum CapabilitiesChunk { case data([UInt8]), bad, noChannel }
 
     /// One chunk of the capabilities string (DDCCapabilities has the framing).
-    private func arm64CapabilitiesChunk(displayID: CGDirectDisplayID, offset: Int) -> CapabilitiesChunk {
-        guard let avService = findAVService(for: displayID) else { return .noChannel }
+    private func arm64CapabilitiesChunk(operation: DDCConnectionPolicy.Operation, offset: Int) -> CapabilitiesChunk {
+        guard allows(operation), !readsQuarantined(operation),
+              let avService = findAVService(for: operation.displayID) else { return .noChannel }
         var request = DDCCapabilities.request(offset: offset)
         // One copy: doubled chunk requests stopped a monitor's DDC until a replug (PR #245),
         // and a failed read only falls back to the standard input list.
-        guard IOAVServiceWriteI2C(avService, 0x37, 0x51, &request, UInt32(request.count)) == kIOReturnSuccess else {
+        guard allows(operation),
+              IOAVServiceWriteI2C(avService, 0x37, 0x51, &request, UInt32(request.count)) == kIOReturnSuccess else {
             return .bad
         }
         Thread.sleep(forTimeInterval: 0.05)
+        guard allows(operation) else { return .noChannel }
         var reply = [UInt8](repeating: 0, count: DDCCapabilities.replyLength)
         guard IOAVServiceReadI2C(avService, 0x37, 0x51, &reply, UInt32(reply.count)) == kIOReturnSuccess,
               let data = DDCCapabilities.data(fromReply: reply, offset: offset) else { return .bad }
@@ -503,7 +519,9 @@ final class DDCService: ObservableObject, @unchecked Sendable {
 
     /// Synchronous DDC write (VCP Set). Returns true on success.
     /// On ARM64 uses the IOAVService path; on x86_64 uses the IOFramebuffer I2C path.
-    private func writeSynchronous(displayID: CGDirectDisplayID, command: UInt8, value: UInt16) -> Bool {
+    private func writeSynchronous(operation: DDCConnectionPolicy.Operation, command: UInt8, value: UInt16) -> Bool {
+        guard allows(operation) else { return false }
+        let displayID = operation.displayID
         let start = DispatchTime.now()
         defer {
             let ms = Self.millisSince(start)
@@ -512,88 +530,70 @@ final class DDCService: ObservableObject, @unchecked Sendable {
             }
         }
 #if arch(arm64)
-        if arm64Write(displayID: displayID, command: command, value: value) {
+        if arm64Write(operation: operation, command: command, value: value) {
             return true
         }
         return false
 #else
-        return intelWriteSynchronous(displayID: displayID, command: command, value: value)
+        return intelWriteSynchronous(operation: operation, command: command, value: value)
 #endif
     }
 
     /// Past this many consecutive read failures, reads are quarantined (fail fast, no
     /// I2C traffic); writes are unaffected. See docs/ddc-notes.md for why.
-    private var readFailStreak: [CGDirectDisplayID: Int] = [:]
     private let readStateLock = NSLock()
-    private let readQuarantineThreshold = 6
-    /// After expiry, one fresh probe window opens (streak resets); persistent failure
-    /// re-quarantines, so a transient burst can't kill reads for the rest of the session.
-    private var readQuarantineUntil: [CGDirectDisplayID: Date] = [:]
-    private let readQuarantineInterval: TimeInterval = 600
-    /// A failed attempt this slow is a channel that does not ack at all (the I2C call gives
-    /// up after about 6 s), not a garbage reply, so it quarantines at once: the reads queued
-    /// behind it fail fast, and a hold before an enable or disable waits for one attempt
-    /// instead of all of them. See docs/ddc-notes.md (the hold around enable and disable).
-    private static let deafAttemptMs = 3000.0
+    private var readQuarantine = DDCReadQuarantine()
 
-    private func readsQuarantined(_ displayID: CGDirectDisplayID) -> Bool {
-        readStateLock.withLock { readQuarantineUntil[displayID].map { Date() < $0 } ?? false }
+    private func readsQuarantined(_ operation: DDCConnectionPolicy.Operation) -> Bool {
+        readStateLock.withLock { readQuarantine.status(for: operation.uuid) == .quarantined }
     }
 
     /// Synchronous DDC read (VCP Get). Returns (current, max) or nil on failure.
     private func readSynchronous(
-        displayID: CGDirectDisplayID,
+        operation: DDCConnectionPolicy.Operation,
         command: UInt8
     ) -> (current: UInt16, max: UInt16)? {
-        var quarantineExpired = false
-        let quarantined = readStateLock.withLock { () -> Bool in
-            guard let until = readQuarantineUntil[displayID] else { return false }
-            guard Date() >= until else { return true }
-            readQuarantineUntil.removeValue(forKey: displayID)
-            readFailStreak[displayID] = 0
-            quarantineExpired = true
-            return false
-        }
-        guard !quarantined else { return nil }
-        if quarantineExpired {
+        guard allows(operation) else { return nil }
+        let displayID = operation.displayID
+        let status = readStateLock.withLock { readQuarantine.status(for: operation.uuid) }
+        guard status != .quarantined else { return nil }
+        if status == .expired {
             Self.log.notice("display \(displayID, privacy: .public): read quarantine expired, probing again")
         }
 
         let start = DispatchTime.now()
 #if arch(arm64)
-        let result = arm64Read(displayID: displayID, command: command)
+        let result = arm64Read(operation: operation, command: command)
 #else
-        let result = intelReadSynchronous(displayID: displayID, command: command)
+        let result = intelReadSynchronous(operation: operation, command: command)
 #endif
         let ms = Self.millisSince(start)
         if ms > Self.slowOpThresholdMs {
             Self.log.notice("slow read \(Self.hex(command), privacy: .public) display \(displayID, privacy: .public): \(Int(ms), privacy: .public) ms")
         }
 
-        var quarantinedAt: Int?
-        readStateLock.withLock {
+        // The failing request can itself cause a hotplug before it returns (#346).
+        // Keep that failure against its captured UUID, but never let an old success
+        // clear the next connection's failures or return a value for a reused ID.
+        let stillCurrent = allows(operation)
+        let quarantinedAt: Int? = readStateLock.withLock {
             if result == nil {
-                var streak = readFailStreak[displayID, default: 0] + 1
-                if ms >= Self.deafAttemptMs { streak = max(streak, readQuarantineThreshold) }
-                readFailStreak[displayID] = streak
-                if streak >= readQuarantineThreshold {
-                    readQuarantineUntil[displayID] = Date().addingTimeInterval(readQuarantineInterval)
-                    quarantinedAt = streak
-                }
-            } else {
-                readFailStreak[displayID] = 0
+                return readQuarantine.recordFailure(for: operation.uuid, durationMs: ms)
             }
+            if stillCurrent { readQuarantine.recordSuccess(for: operation.uuid) }
+            return nil
         }
         if let streak = quarantinedAt {
-            let why = ms >= Self.deafAttemptMs ? "a read timed out" : "\(streak) consecutive read failures"
-            Self.log.notice("display \(displayID, privacy: .public): \(why, privacy: .public), reads quarantined for \(Int(self.readQuarantineInterval), privacy: .public) s")
+            let why = ms >= DDCReadQuarantine.slowAttemptMs ? "a read timed out" : "\(streak) consecutive read failures"
+            Self.log.notice("display \(displayID, privacy: .public): \(why, privacy: .public), reads quarantined for \(Int(DDCReadQuarantine.interval), privacy: .public) s")
         }
-        return result
+        return stillCurrent ? result : nil
     }
 
     // MARK: - Intel Write/Read
 
-    private func intelWriteSynchronous(displayID: CGDirectDisplayID, command: UInt8, value: UInt16) -> Bool {
+    private func intelWriteSynchronous(operation: DDCConnectionPolicy.Operation, command: UInt8, value: UInt16) -> Bool {
+        let displayID = operation.displayID
         guard let fb = framebufferService(for: displayID) else {
             return false
         }
@@ -601,6 +601,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
 
         // Try all I2C buses (DDC bus is not always bus 0)
         for busIndex: UInt32 in 0..<8 {
+            guard allows(operation) else { return false }
             var iface: io_service_t = 0
             guard IOFBCopyI2CInterfaceForBus(fb, busIndex, &iface) == KERN_SUCCESS else { continue }
             defer { IOObjectRelease(iface) }
@@ -635,6 +636,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
                 req.replyTransactionType = IOOptionBits(kIOI2CNoTransactionType)
                 req.replyBytes          = 0
                 req.minReplyDelay       = 10_000_000 // 10ms
+                guard self.allows(operation) else { return false }
                 let kr = IOI2CSendRequest(conn, IOOptionBits(0), &req)
                 return kr == KERN_SUCCESS && req.result == KERN_SUCCESS
             }
@@ -645,12 +647,14 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         return false
     }
 
-    private func intelReadSynchronous(displayID: CGDirectDisplayID, command: UInt8) -> (current: UInt16, max: UInt16)? {
+    private func intelReadSynchronous(operation: DDCConnectionPolicy.Operation, command: UInt8) -> (current: UInt16, max: UInt16)? {
+        let displayID = operation.displayID
         guard let fb = framebufferService(for: displayID) else { return nil }
         defer { IOObjectRelease(fb) }
 
         // Try all I2C buses
         for busIndex: UInt32 in 0..<8 {
+            guard allows(operation) else { return nil }
             var iface: io_service_t = 0
             guard IOFBCopyI2CInterfaceForBus(fb, busIndex, &iface) == KERN_SUCCESS else { continue }
             defer { IOObjectRelease(iface) }
@@ -690,7 +694,8 @@ final class DDCService: ObservableObject, @unchecked Sendable {
                     req.replyBytes          = UInt32(replyCount)
                     req.minReplyDelay       = 50_000_000 // 50ms
 
-                    guard IOI2CSendRequest(conn, IOOptionBits(0), &req) == KERN_SUCCESS,
+                    guard self.allows(operation),
+                          IOI2CSendRequest(conn, IOOptionBits(0), &req) == KERN_SUCCESS,
                           req.result == KERN_SUCCESS else { return }
 
                     // Reply: [0x6E, 0x88, 0x02, errCode, VCP echo, type, maxHi, maxLo, curHi, curLo, chk]
@@ -709,30 +714,29 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         return nil
     }
 
+}
+
+// MARK: - Async API and channel lifecycle
+
+extension DDCService {
+
     // MARK: - Cache Cleanup
 
     func clearCache(for displayID: CGDirectDisplayID) {
         cacheLock.lock()
         vcpCache.removeValue(forKey: displayID)
         cacheLock.unlock()
-        readStateLock.withLock {
-            readFailStreak.removeValue(forKey: displayID)
-            readQuarantineUntil.removeValue(forKey: displayID)
-        }
+        // The UUID-keyed read cooldown deliberately survives a physical reconnect.
 #if arch(arm64)
         invalidateAVServiceCache(for: displayID)
 #endif
     }
 
-    /// Flushes every channel pairing and read quarantine so the next op re-walks and
+    /// Flushes every channel pairing so the next op re-walks and
     /// re-matches by identity. Called on any reconfiguration: see docs/ddc-notes.md
     /// (failure classes) for why a per-removed-ID cleanup isn't enough.
     func invalidateAllChannelMappings() {
         Self.log.notice("display reconfiguration: channel map flushed, pairing re-runs on the next DDC op")
-        readStateLock.withLock {
-            readFailStreak.removeAll()
-            readQuarantineUntil.removeAll()
-        }
 #if arch(arm64)
         avServiceLock.lock()
         avServiceTopology &+= 1
@@ -770,9 +774,12 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         value: UInt16,
         completion: (@Sendable (Bool) -> Void)? = nil
     ) {
+        guard let operation = operationToken(for: displayID) else { completion?(false); return }
         operationQueues.queue(for: displayID).async {
             for attempt in 0..<3 {
-                if self.writeSynchronous(displayID: displayID, command: command, value: value) {
+                guard self.allows(operation) else { break }
+                if self.writeSynchronous(operation: operation, command: command, value: value) {
+                    guard self.allows(operation) else { completion?(false); return }
                     // Invalidate cached value so next read reflects the new setting.
                     self.cacheLock.lock()
                     self.vcpCache[displayID]?[command] = nil
@@ -795,9 +802,10 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         command: UInt8,
         completion: @escaping @Sendable ((current: UInt16, max: UInt16)?) -> Void
     ) {
+        guard let operation = operationToken(for: displayID) else { completion(nil); return }
         // Fast path: return cached value if still fresh
         cacheLock.lock()
-        if let entry = vcpCache[displayID]?[command], !entry.isExpired {
+        if let entry = vcpCache[displayID]?[command], entry.operation == operation, !entry.isExpired {
             cacheLock.unlock()
             completion((current: entry.current, max: entry.max))
             return
@@ -806,11 +814,13 @@ final class DDCService: ObservableObject, @unchecked Sendable {
 
         operationQueues.queue(for: displayID).async {
             for attempt in 0..<3 {
-                if let r = self.readSynchronous(displayID: displayID, command: command) {
+                guard self.allows(operation), !self.readsQuarantined(operation) else { break }
+                if let r = self.readSynchronous(operation: operation, command: command) {
+                    guard self.allows(operation) else { completion(nil); return }
                     self.cacheLock.lock()
                     if self.vcpCache[displayID] == nil { self.vcpCache[displayID] = [:] }
                     self.vcpCache[displayID]![command] = VCPCacheEntry(
-                        current: r.current, max: r.max, timestamp: Date()
+                        operation: operation, current: r.current, max: r.max, timestamp: Date()
                     )
                     self.cacheLock.unlock()
                     completion(r)
@@ -849,24 +859,30 @@ final class DDCService: ObservableObject, @unchecked Sendable {
     /// where the input list falls back to the standard one.
     func readCapabilities(displayID: CGDirectDisplayID) async -> String? {
 #if arch(arm64)
+        guard let operation = operationToken(for: displayID) else { return nil }
         var bytes: [UInt8] = []
         var bad = 0
         while bytes.count < 4096 {
             // A deaf channel would otherwise take about 6 s per chunk, up to 400 times.
-            guard !readsQuarantined(displayID) else {
+            guard allows(operation), !readsQuarantined(operation) else {
                 Self.log.notice("capabilities display \(displayID, privacy: .public): reads quarantined, stopped at byte \(bytes.count, privacy: .public)")
                 return nil
             }
             let offset = bytes.count
             let chunk = await withCheckedContinuation { continuation in
                 operationQueues.queue(for: displayID).async {
+                    guard self.allows(operation), !self.readsQuarantined(operation) else {
+                        continuation.resume(returning: CapabilitiesChunk.noChannel)
+                        return
+                    }
                     let start = DispatchTime.now()
-                    let chunk = self.arm64CapabilitiesChunk(displayID: displayID, offset: offset)
-                    if case .bad = chunk, Self.millisSince(start) >= Self.deafAttemptMs {
+                    let chunk = self.arm64CapabilitiesChunk(operation: operation, offset: offset)
+                    let duration = Self.millisSince(start)
+                    if case .bad = chunk, duration >= DDCReadQuarantine.slowAttemptMs {
                         self.readStateLock.withLock {
-                            self.readQuarantineUntil[displayID] = Date().addingTimeInterval(self.readQuarantineInterval)
+                            _ = self.readQuarantine.recordFailure(for: operation.uuid, durationMs: duration)
                         }
-                        Self.log.notice("capabilities display \(displayID, privacy: .public): a chunk timed out, reads quarantined for \(Int(self.readQuarantineInterval), privacy: .public) s")
+                        Self.log.notice("capabilities display \(displayID, privacy: .public): a chunk timed out, reads quarantined for \(Int(DDCReadQuarantine.interval), privacy: .public) s")
                     }
                     continuation.resume(returning: chunk)
                 }
@@ -910,11 +926,13 @@ final class DDCService: ObservableObject, @unchecked Sendable {
     ///   - `.none` means the I2C read was attempted but failed
     func readBatchVCPCodes(displayID: CGDirectDisplayID) async -> [UInt8: UInt16?] {
         let codes: [UInt8] = [0x10, 0x12, 0x14, 0x16, 0x18, 0x1A, 0x60, 0x62, 0x87, 0xD6, 0xDC]
+        let unavailable = Dictionary(uniqueKeysWithValues: codes.map { ($0, UInt16?.none) })
+        guard let operation = operationToken(for: displayID) else { return unavailable }
 
         // Check if we have a full fresh cache for all codes
         let cachedResult: [UInt8: UInt16?]? = cacheLock.withLock {
             guard let existingCache = vcpCache[displayID] else { return nil }
-            let allCached = codes.allSatisfy { existingCache[$0].map { !$0.isExpired } ?? false }
+            let allCached = codes.allSatisfy { existingCache[$0].map { $0.operation == operation && !$0.isExpired } ?? false }
             guard allCached else { return nil }
             return Dictionary(uniqueKeysWithValues: codes.map { code -> (UInt8, UInt16?) in
                 guard let entry = existingCache[code] else { return (code, nil) }
@@ -927,6 +945,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
 
         return await withCheckedContinuation { continuation in
             operationQueues.queue(for: displayID).async {
+                guard self.allows(operation) else { continuation.resume(returning: unavailable); return }
                 var result: [UInt8: UInt16?] = [:]
                 var cachedCodes = Set<UInt8>()
 
@@ -934,7 +953,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
                 self.cacheLock.lock()
                 if let cache = self.vcpCache[displayID] {
                     for code in codes {
-                        if let entry = cache[code], !entry.isExpired {
+                        if let entry = cache[code], entry.operation == operation, !entry.isExpired {
                             result[code] = entry.current
                             cachedCodes.insert(code)
                         }
@@ -943,13 +962,14 @@ final class DDCService: ObservableObject, @unchecked Sendable {
                 self.cacheLock.unlock()
 
                 for code in codes {
+                    guard self.allows(operation) else { continuation.resume(returning: unavailable); return }
                     if cachedCodes.contains(code) { continue }
-                    if let r = self.readSynchronous(displayID: displayID, command: code) {
+                    if let r = self.readSynchronous(operation: operation, command: code) {
                         result[code] = r.current
                         self.cacheLock.lock()
                         if self.vcpCache[displayID] == nil { self.vcpCache[displayID] = [:] }
                         self.vcpCache[displayID]![code] = VCPCacheEntry(
-                            current: r.current, max: r.max, timestamp: Date()
+                            operation: operation, current: r.current, max: r.max, timestamp: Date()
                         )
                         self.cacheLock.unlock()
                         // No extra delay here, arm64Read already waits for the reply
@@ -957,7 +977,71 @@ final class DDCService: ObservableObject, @unchecked Sendable {
                         result[code] = nil
                     }
                 }
-                continuation.resume(returning: result)
+                continuation.resume(returning: self.allows(operation) ? result : unavailable)
+            }
+        }
+    }
+}
+
+// MARK: - Per-display access
+
+extension DDCService {
+    /// Called before arrival probes. An unavailable UUID fails closed instead of borrowing
+    /// a vendor/model fallback that two identical monitors can share.
+    @MainActor
+    func updateDisplayConnections(fingerprints: [CGDirectDisplayID: String]) {
+        var connections: [CGDirectDisplayID: DDCConnectionPolicy.Connection] = [:]
+        for (id, fingerprint) in fingerprints {
+            guard let uuid = DisplayInfo.cgDisplayUUID(id) else { continue }
+            connections[id] = DDCConnectionPolicy.Connection(uuid: uuid, fingerprint: fingerprint)
+        }
+        policyLock.withLock { connectionPolicy.updateConnections(connections) }
+    }
+
+    func operationToken(for displayID: CGDirectDisplayID) -> DDCConnectionPolicy.Operation? {
+        policyLock.withLock { connectionPolicy.operation(for: displayID) }
+    }
+
+    /// Rechecked on the queue, between retries, and immediately before every I2C call.
+    /// An I2C call already in progress cannot be cancelled by changing this policy.
+    func allows(_ operation: DDCConnectionPolicy.Operation) -> Bool {
+        policyLock.withLock { connectionPolicy.allows(operation) }
+    }
+
+    func isEnabled(for displayID: CGDirectDisplayID) -> Bool {
+        operationToken(for: displayID) != nil
+    }
+
+    var isDisabledForLaunch: Bool {
+        policyLock.withLock { connectionPolicy.disabledForLaunch }
+    }
+
+    /// The saved choice, independent of the temporary --disable-ddc launch override.
+    func isDisplayDisabled(uuid: String) -> Bool {
+        policyLock.withLock { connectionPolicy.disabledUUIDs.contains(uuid) }
+    }
+
+    @MainActor
+    func setDisplayDisabled(_ disabled: Bool, for display: DisplayInfo) {
+        objectWillChange.send()
+        let uuid = display.displayUUID
+        let saved = policyLock.withLock {
+            connectionPolicy.setDisabled(disabled, for: uuid)
+            return connectionPolicy.disabledUUIDs.sorted()
+        }
+        UserDefaults.standard.set(saved, forKey: Self.disabledDisplaysKey)
+        clearCache(for: display.displayID)
+        BrightnessService.shared.invalidateDDCTopology(for: [display.displayID])
+        if disabled {
+            display.volumeSupported = false
+        } else {
+            // Explicitly turning hardware controls back on is a user-requested retry.
+            readStateLock.withLock { readQuarantine.reset(uuid) }
+            guard isEnabled(for: display.displayID) else { return }
+            Task {
+                await BrightnessService.shared.refreshBrightness(for: display)
+                VolumeService.shared.refreshVolume(for: display)
+                await InputSwitchService.shared.refreshInput(display)
             }
         }
     }

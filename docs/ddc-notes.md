@@ -16,7 +16,8 @@ ships as a result. Read this before touching DDCService or chasing a
   reply's header AND checksum. Quarantines a display's reads after 6
   consecutive raw failures (10 min expiry, fresh probe window after). The
   whole display-to-channel map is flushed on any display reconfiguration
-  (IDs get reshuffled with no removal event).
+  (IDs get reshuffled with no removal event). Read quarantine is UUID-keyed
+  and survives those flushes and physical reconnects.
 - `Crisp/Services/BrightnessService.swift`: routing and pacing. DDC when
   it works, full-range software gamma when `ddcAvailable` latches false (3
   consecutive failed writes), and full-range software gamma while a
@@ -167,7 +168,33 @@ on every DDC op kept that engine busy for most of a refresh, and WindowServer's 
 freezes behind it the same way (issue #33's shape; measured once as a 6 s freeze on a
 reconnect that landed inside a 6 s volume read). `DDCService.noChannelSince` remembers
 a miss for 20 s so a refresh does one walk instead of six, while still picking up a
-monitor that answers late. A read attempt that fails after more than 3 s quarantines that display's reads at once for the same reason (`deafAttemptMs`): on 2026-10-05 a deaf U2412M's arrival probe queued 0x62 and 0x60 at 3 attempts each, every attempt took about 6 s, and the disconnect behind it waited 33 s. The reconfiguration flush still clears the quarantine, because a replug is recovery step 2 and IDs reshuffle, so a deaf channel costs one 6 s attempt per display change.
+monitor that answers late. A read attempt that fails after more than 3 s quarantines that display's reads at once for the same reason (`DDCReadQuarantine.slowAttemptMs`): on 2026-10-05 a deaf U2412M's arrival probe queued 0x62 and 0x60 at 3 attempts each, every attempt took about 6 s, and the disconnect behind it waited 33 s. The cooldown now survives reconnects and ID reshuffles. Turning Hardware Controls (DDC) off and back on is an explicit retry; ordinary reconfiguration does not clear it.
+
+## Hub connections that fail on the first query (#346)
+
+Some USB-C-to-HDMI hubs can lose video after a single Get VCP request, before
+any reply is read. Quarantine and retries cannot prevent that first failure.
+Advanced Settings > Displays > Hardware Controls (DDC) saves a UUID-keyed opt-out
+(`crisp.ddcDisabledDisplays`). It blocks brightness, volume, input and capabilities
+traffic in DDCService, including already-queued operations and both hardware paths.
+Scaling and software brightness remain available. A call already inside the driver
+cannot be cancelled, so configure the opt-out before probing a suspect connection.
+
+For a first launch on an affected desk, start the compiled app with DDC disabled:
+
+```sh
+open /path/to/Crisp.app --args --disable-ddc
+```
+
+This flag disables DDC for the entire launch without changing saved per-display
+choices. In Advanced Settings > Displays, turn Hardware Controls (DDC) off for
+the hub-connected monitor, quit, then launch normally. The directly connected
+monitor keeps hardware controls. Unit tests and builds do not launch Crisp.
+
+Connection snapshots reject queued work after removal, ID reuse, port changes, or
+an access-policy change. Reconnect-time probes are cancelled on removal and check
+their connection token before running after the three-second link-training delay.
+Virtual displays created by Crisp are not candidates for DDC channel matching.
 
 ## Input switching (#196)
 

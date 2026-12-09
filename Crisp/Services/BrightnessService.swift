@@ -347,16 +347,13 @@ final class BrightnessService: @unchecked Sendable {
                 }
             }
         } else {
+            guard DDCService.shared.isEnabled(for: displayID) else { return }
+            // A software slider represents the gamma factor, not the backlight.
+            // Reading DDC here would replace it with the unchanged hardware level
+            // at every panel poll, pulling the Combined handle out of sync too.
+            guard brightnessBackend(for: display) != .software else { return }
             let readToken = ddcPumpLock.withLock {
                 ddcOperationGeneration.currentToken(for: displayID)
-            }
-            // DDC already known unavailable: nothing to read back from gamma
-            // tables, so leave the value as-is.
-            let knownUnavailable: Bool = ddcAvailableLock.withLock {
-                ddcAvailable[displayID] == false
-            }
-            if knownUnavailable {
-                return
             }
 
             DDCService.shared.readAsync(
@@ -382,6 +379,8 @@ final class BrightnessService: @unchecked Sendable {
                         Self.log.notice("display \(displayID, privacy: .public): DDC brightness read ok \(result.current, privacy: .public)/\(result.max, privacy: .public), brightness over DDC")
                     }
                     Task { @MainActor in
+                        // The route may have changed while this read was in flight.
+                        guard self.brightnessBackend(for: display) != .software else { return }
                         // DDC reads quantize, so a value we just set can read
                         // back slightly off. Adopt the read only on first seed
                         // or a large enough change to be a real external move.
@@ -1118,6 +1117,7 @@ extension BrightnessService {
     // MARK: - Forced Software Route (user-set, uuid-persisted)
 
     private func isSoftwareForced(displayID: CGDirectDisplayID) -> Bool {
+        if !DDCService.shared.isEnabled(for: displayID) { return true }
         guard let uuid = Self.displayUUIDString(for: displayID) else { return false }
         return ddcAvailableLock.withLock { forcedSoftwareUUIDs.contains(uuid) }
     }
@@ -1182,6 +1182,7 @@ extension BrightnessService {
     @MainActor
     func brightnessControlRow(for display: DisplayInfo) -> BrightnessControlRoute.Row {
         let id = display.displayID
+        let hardwareDisabled = !DDCService.shared.isEnabled(for: id)
         // Intel has no channel cache, so there the row comes with the first good write.
         #if arch(arm64)
         let hasChannel = DDCService.shared.hasKnownChannel(for: id)
@@ -1190,7 +1191,7 @@ extension BrightnessService {
         #endif
         return ddcAvailableLock.withLock {
             BrightnessControlRoute.row(
-                choseSoftware: forcedSoftwareUUIDs.contains(display.displayUUID),
+                choseSoftware: hardwareDisabled || forcedSoftwareUUIDs.contains(display.displayUUID),
                 hdr: hdrDimmedDisplays.contains(id),
                 ddcAvailable: ddcAvailable[id],
                 ddcReachable: hasChannel || ddcAnswered.contains(id)

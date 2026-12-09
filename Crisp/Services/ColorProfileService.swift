@@ -246,6 +246,45 @@ final class ColorProfileService: @unchecked Sendable {
 
     // MARK: - Profile Switching
 
+    /// A mirrored virtual source must use the physical receiver's color space
+    /// before the mirror is enabled. Updating an already-active mirror can leave
+    /// WindowServer alternating between its old and new color transforms.
+    /// The physical display's selected profile is never changed here.
+    func synchronizeVirtualMirrorProfile(source: CGDirectDisplayID, target: CGDirectDisplayID) async -> Bool {
+        guard CGDisplayVendorNumber(source) == CrispVirtualDisplayIdentity.vendorID,
+              CGDisplayVendorNumber(target) != CrispVirtualDisplayIdentity.vendorID else { return false }
+
+        var reference: (profile: ICCProfile, data: Data)?
+        var assigned = false
+        for _ in 0..<15 {
+            guard !Task.isCancelled, CGDisplayIsOnline(source) != 0, CGDisplayIsOnline(target) != 0 else { return false }
+            if reference == nil, let url = currentProfileURL(for: target),
+               let profile = ICCProfile(url: url), profile.isDisplayProfile,
+               let data = Self.activeProfileData(for: target) {
+                reference = (profile, data)
+            }
+            // A newly registered virtual can briefly have no ColorSync device.
+            // Retry a rejected assignment, but don't repeatedly rewrite a
+            // successful one while waiting for the active profile to catch up.
+            // The physical target's profile can also arrive after the CG add event.
+            if let reference {
+                if currentProfileURL(for: source)?.standardizedFileURL == reference.profile.path.standardizedFileURL,
+                   Self.activeProfileData(for: source) == reference.data { return true }
+                if !assigned { assigned = setProfile(reference.profile, for: source) }
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard let reference else { return false }
+        return currentProfileURL(for: source)?.standardizedFileURL == reference.profile.path.standardizedFileURL
+            && Self.activeProfileData(for: source) == reference.data
+    }
+
+    private static func activeProfileData(for displayID: CGDirectDisplayID) -> Data? {
+        guard let profile = ColorSyncProfileCreateWithDisplayID(displayID)?.takeRetainedValue(),
+              let data = ColorSyncProfileCopyData(profile, nil)?.takeRetainedValue() else { return nil }
+        return data as Data
+    }
+
     /// Sets the ICC profile for the given display using ColorSync.
     /// Returns true on success.
     @discardableResult

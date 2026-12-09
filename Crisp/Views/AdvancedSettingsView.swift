@@ -422,6 +422,7 @@ func advancedSettingsDisplays(_ displays: [DisplayInfo]) -> [DisplayInfo] {
 /// Scaling with the resolution slider, Image Adjustment).
 private struct AdvancedDisplayPage: View {
     @ObservedObject var display: DisplayInfo
+    @ObservedObject private var ddc = DDCService.shared
     @EnvironmentObject var displayManager: DisplayManager
     @StateObject private var modes: DisplayModeController
     @StateObject private var color: DisplayProfileController
@@ -513,6 +514,7 @@ private struct AdvancedDisplayPage: View {
                 }
                 if !display.isBuiltin {
                     BrightnessControlPicker(display: display)
+                        .disabled(!ddc.isEnabled(for: display.displayID))
                 }
                 ExtraBrightnessView(display: display, inForm: true)
                 SystemAutoBrightnessView(display: display)
@@ -524,6 +526,16 @@ private struct AdvancedDisplayPage: View {
                 Toggle("Main Display", isOn: Binding(get: { display.isMain }, set: { if $0 { makeMain() } }))
                     .disabled(display.isMain)
                 if !display.isBuiltin {
+                    CenteredToggle(title: "Hardware Controls (DDC)", detail: Text(
+                        "Turn off for hubs or adapters that cause flickering or disconnects. Scaling and software dimming stay available."),
+                                   isOn: Binding(
+                        get: { !ddc.isDisplayDisabled(uuid: display.displayUUID) },
+                        set: { ddc.setDisplayDisabled(!$0, for: display) }
+                    ))
+                    if ddc.isDisabledForLaunch {
+                        Text("Hardware controls are disabled for this launch. Saved choices take effect when you launch normally.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     // On for a monitor that never answers the 0x62 probe read forces write-only
                     // volume (#57); off stops volume commands to a monitor whose DDC stops after
                     // repeated volume writes (#245). Shown whatever Show Volume Sliders says:
@@ -534,6 +546,7 @@ private struct AdvancedDisplayPage: View {
                         get: { display.volumeSupported },
                         set: { VolumeService.shared.setEnabled($0, for: display) }
                     ))
+                    .disabled(!ddc.isEnabled(for: display.displayID))
                 }
                 // Last, as on the card: it removes the display from this tab.
                 if PhysicalDisplayToggleService.shared.isSupported,
