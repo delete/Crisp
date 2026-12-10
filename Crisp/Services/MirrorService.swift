@@ -169,6 +169,31 @@ final class MirrorService: @unchecked Sendable {
         }
     }
 
+    /// Retained virtual desktops normally keep their mirror through display sleep.
+    /// Only repair a missing relationship or a profile that actually changed.
+    func recoverVirtualMirror(source: CGDirectDisplayID) async -> Bool {
+        guard !Task.isCancelled, CGDisplayIsOnline(source) != 0,
+              let saved = associations[Self.identity(of: source)],
+              let target = associatedDisplay(for: Self.identity(of: source)) else { return false }
+        let currentSource = CGDisplayMirrorsDisplay(target)
+        guard currentSource == kCGNullDirectDisplay || currentSource == source else { return false }
+        if currentSource == source,
+           ColorProfileService.shared.virtualMirrorProfilesMatch(source: source, target: target) {
+            Self.log.notice("Retained virtual mirror source \(source) to display \(target) after resume")
+            return true
+        }
+        guard !Task.isCancelled else { return false }
+        let origin = currentSource == source ? CGDisplayBounds(source).origin : CGPoint(x: Int(saved.x), y: Int(saved.y))
+        let success = await enableMirror(source: source, target: target, origin: origin, remember: false)
+        let verified = success && CGDisplayMirrorsDisplay(target) == source
+        if verified {
+            Self.log.notice("Restored virtual mirror source \(source) to display \(target) after resume")
+        } else if !Task.isCancelled {
+            Self.log.error("Could not restore virtual mirror source \(source) to display \(target) after resume")
+        }
+        return verified
+    }
+
     func hasSavedAssociation(for identity: String) -> Bool {
         associations[identity] != nil
     }

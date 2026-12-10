@@ -246,6 +246,13 @@ final class ColorProfileService: @unchecked Sendable {
 
     // MARK: - Profile Switching
 
+    func virtualMirrorProfilesMatch(source: CGDirectDisplayID, target: CGDirectDisplayID) -> Bool {
+        guard let targetURL = currentProfileURL(for: target),
+              currentProfileURL(for: source)?.standardizedFileURL == targetURL.standardizedFileURL,
+              let targetData = Self.activeProfileData(for: target) else { return false }
+        return Self.activeProfileData(for: source) == targetData
+    }
+
     /// A mirrored virtual source must use the physical receiver's color space
     /// before the mirror is enabled. Updating an already-active mirror can leave
     /// WindowServer alternating between its old and new color transforms.

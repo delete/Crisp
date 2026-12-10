@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import os.log
 
 // CGVirtualDisplay and CGVirtualDisplaySettings are ObjC objects without Sendable
 // conformance, but we only use them sequentially (create on main → pass to background
@@ -15,6 +16,7 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     static let shared = VirtualDisplayService()
     private init() {
         loadConfigs()
+        observeScreenLock()
     }
 
     private var topologyTask: Task<Void, Never>?
@@ -24,6 +26,10 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     private var previouslyMissingTargets: Set<UUID> = []
     private var resumeAttempts: Set<UUID> = []
     private var creatingConfigIDs: Set<UUID> = []
+    private static let log = Logger(subsystem: "com.crisp.app", category: "virtualrecovery")
+    private var mirrorRecovery = VirtualMirrorRecovery()
+    private var mirrorRecoveryTask: Task<Void, Never>?
+    private var screenLockObservers: [NSObjectProtocol] = []
 
     // MARK: - Config Model
 
@@ -142,6 +148,8 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     /// block on WindowServer IPC. See docs/display-notes.md (VirtualDisplayService.create).
     @discardableResult
     func create(config: VirtualDisplayConfig) async -> Bool {
+        if activeDisplayObjects[config.id] != nil { return true }
+        await mirrorRecoveryTask?.value
         if activeDisplayObjects[config.id] != nil { return true }
         guard !isShuttingDown, !creatingConfigIDs.contains(config.id) else { return false }
         if MirrorService.shared.hasSavedAssociation(for: config.displayUUID),
@@ -276,6 +284,9 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     func destroyAll() {
         isShuttingDown = true
         topologyTask?.cancel()
+        mirrorRecoveryTask?.cancel()
+        screenLockObservers.forEach(DistributedNotificationCenter.default().removeObserver)
+        screenLockObservers = []
         for uuid in activeConfigIDs {
             activeDisplayObjects.removeValue(forKey: uuid)
         }
@@ -335,23 +346,84 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
 
     func scheduleAssociationReconcile() {
         guard !isShuttingDown else { return }
+        mirrorRecovery.topologyChanged(at: ProcessInfo.processInfo.systemUptime)
         topologyPending = true
+        startTopologyTask()
+    }
+
+    private func startTopologyTask() {
         guard topologyTask == nil else { return }
         topologyTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.topologyTask = nil }
-            while self.topologyPending && !self.isShuttingDown && !Task.isCancelled {
+            while (self.topologyPending || self.mirrorRecovery.shouldWait) && !self.isShuttingDown && !Task.isCancelled {
+                // Sleeping physical targets can disappear from CG's list. Keep
+                // their virtual desktops alive until resume has settled, so
+                // their windows do not migrate as if a cable were unplugged.
+                guard !self.mirrorRecovery.isSuspended else { return }
                 try? await Task.sleep(nanoseconds: 150_000_000)
-                guard !Task.isCancelled, !self.isShuttingDown else { return }
-                self.topologyPending = false
-                await self.reconcileAssociatedDisplays()
+                guard !Task.isCancelled, !self.isShuttingDown, !self.mirrorRecovery.isSuspended else { return }
+                if let token = self.mirrorRecovery.begin(at: ProcessInfo.processInfo.systemUptime,
+                                                        configurationInFlight: !self.creatingConfigIDs.isEmpty) {
+                    self.topologyPending = false
+                    await self.reconcileAssociatedDisplays()
+                    let task = Task { @MainActor in await self.recoverAssociatedMirrors(token: token) }
+                    self.mirrorRecoveryTask = task
+                    await task.value
+                    self.mirrorRecoveryTask = nil
+                    self.mirrorRecovery.finish(token)
+                } else if self.topologyPending && !self.mirrorRecovery.shouldWait {
+                    self.topologyPending = false
+                    await self.reconcileAssociatedDisplays()
+                }
             }
         }
     }
 
+    // loginwindow's distributed lock events also cover locking without display sleep.
+    // These names are undocumented; NSWorkspace sleep/wake is handled separately.
+    private func observeScreenLock() {
+        for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
+            screenLockObservers.append(DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name(name), object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if locked { self?.pauseMirrorRecovery(.screenLock) } else { self?.resumeMirrorRecovery(.screenLock) }
+                }
+            })
+        }
+    }
+
+    func pauseMirrorRecovery(_ reason: VirtualMirrorRecovery.Suspension) {
+        guard !isShuttingDown else { return }
+        mirrorRecovery.suspend(reason)
+        mirrorRecoveryTask?.cancel()
+        Self.log.info("Paused virtual mirror recovery: \(String(describing: reason), privacy: .public)")
+    }
+
+    func resumeMirrorRecovery(_ reason: VirtualMirrorRecovery.Suspension) {
+        guard !isShuttingDown else { return }
+        mirrorRecovery.resume(reason, at: ProcessInfo.processInfo.systemUptime)
+        if mirrorRecovery.shouldWait || topologyPending { startTopologyTask() }
+        Self.log.info("Resumed virtual mirror recovery: \(String(describing: reason), privacy: .public)")
+    }
+
+    private func recoverAssociatedMirrors(token: UInt64) async {
+        Self.log.notice("Starting virtual mirror recovery after resume")
+        for config in configs {
+            guard !Task.isCancelled, !isShuttingDown, mirrorRecovery.isCurrent(token) else { return }
+            guard !creatingConfigIDs.contains(config.id),
+                  let source = activeDisplayObjects[config.id]?.displayID,
+                  MirrorService.shared.associatedDisplay(for: config.displayUUID) != nil else { continue }
+            _ = await MirrorService.shared.recoverVirtualMirror(source: source)
+        }
+        MirroredCursorService.shared.reconcile()
+        Self.log.notice("Finished virtual mirror recovery after resume")
+    }
+
     private func reconcileAssociatedDisplays() async {
         for config in configs where !creatingConfigIDs.contains(config.id) {
-            guard !isShuttingDown, !Task.isCancelled else { return }
+            guard !isShuttingDown, !Task.isCancelled, !mirrorRecovery.isSuspended else { return }
             let associated = MirrorService.shared.hasSavedAssociation(for: config.displayUUID)
             let online = MirrorService.shared.associatedDisplay(for: config.displayUUID) != nil
             // Keep only the numeric ID here: retaining the CGVirtualDisplay object
