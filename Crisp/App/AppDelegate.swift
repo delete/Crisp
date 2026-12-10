@@ -139,35 +139,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         DisplayColorModeService.shared.restoreAtLaunchIfNeeded(using: displayManager)
 
-        // Record every display's mode as the screens go down, so the wake passes
-        // below can put back what macOS moved and nothing else. Both notifications:
-        // a display idle timeout posts screensDidSleep with no system sleep at all.
-        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
-            wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
-                forName: name,
-                object: nil,
-                queue: .main
-            ) { _ in
-                // Delivered on `queue: .main`, so the main actor is current.
-                MainActor.assumeIsolated { ResolutionService.shared.snapshotModesForSleep() }
-            })
-        }
-
-        // screensDidWake counts as much as didWake: displays that sleep on their
-        // own (display idle timeout, Mac stays awake) come back with the transfer
-        // table reset, and no didWake ever fires to restore it (issue #82).
-        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
-            wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
-                forName: name,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    if name == NSWorkspace.didWakeNotification { self?.fullWakePending = true }
-                    self?.onWake?()
-                }
-            })
-        }
+        setupDisplayPowerObservers()
 
         setupStartupBehavior()
         setupStatusItem()
@@ -262,6 +234,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         controlServer.stop()
+        wakeTask?.cancel()
         for obs in wakeObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
@@ -285,14 +258,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         onWake = { [weak self] in
             guard let self, self.wakeTask == nil else { return }
             let dm = self.displayManager
+            VirtualDisplayService.shared.pauseMirrorRecovery(.wakeRestoration)
             self.wakeTask = Task { @MainActor [weak self] in
                 defer {
                     self?.wakeTask = nil
                     self?.fullWakePending = false
+                    VirtualDisplayService.shared.resumeMirrorRecovery(.wakeRestoration)
                 }
                 // Give WindowServer 2 seconds to stabilize after wake before
                 // touching display state.
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
                 // The refresh also re-disconnects any display macOS re-enabled on wake:
                 // it runs reconcile, which puts a remembered disconnect back.
                 dm.refreshDisplays()
@@ -302,6 +278,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 // Three passes with increasing delays; services reapply state as needed.
                 for delay: UInt64 in [0, 4_000_000_000, 8_000_000_000] {
                     try? await Task.sleep(nanoseconds: delay)
+                    guard !Task.isCancelled else { return }
                     for display in dm.displays {
                         // Apply software brightness factor first so GammaService
                         // can read the up-to-date factor when it re-applies its formula.
@@ -1363,3 +1340,43 @@ extension AppDelegate: @MainActor NSStatusItemExpandedInterfaceDelegate {
     }
 }
 #endif
+
+// MARK: - Display power notifications
+
+extension AppDelegate {
+    private func setupDisplayPowerObservers() {
+        // Record every display's mode as the screens go down, so the wake passes
+        // below can put back what macOS moved and nothing else. Both notifications:
+        // a display idle timeout posts screensDidSleep with no system sleep at all.
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
+            wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { _ in
+                // Delivered on `queue: .main`, so the main actor is current.
+                MainActor.assumeIsolated {
+                    ResolutionService.shared.snapshotModesForSleep()
+                    VirtualDisplayService.shared.pauseMirrorRecovery(.displaySleep)
+                }
+            })
+        }
+
+        // screensDidWake counts as much as didWake: displays that sleep on their
+        // own (display idle timeout, Mac stays awake) come back with the transfer
+        // table reset, and no didWake ever fires to restore it (issue #82).
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if name == NSWorkspace.didWakeNotification { self?.fullWakePending = true }
+                    self?.onWake?()
+                    VirtualDisplayService.shared.resumeMirrorRecovery(.displaySleep)
+                }
+            })
+        }
+    }
+}
